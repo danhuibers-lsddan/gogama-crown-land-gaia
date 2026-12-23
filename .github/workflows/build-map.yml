@@ -170,7 +170,7 @@ jobs:
 
               print("Source header:", header, flush=True)
 
-              if header["tile_type"] != 1:
+              if header["tile_type"].name != "MVT":
                   raise RuntimeError(
                       "Expected MVT vector tiles"
                   )
