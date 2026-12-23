@@ -2,13 +2,19 @@ name: Build Gogama Crown Land Map
 
 on:
   workflow_dispatch:
-
+  
+permissions:
+  contents: write
+  
 jobs:
   build-map:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Install conversion tools
         run: |
           python3 -m pip install --user \
@@ -382,3 +388,28 @@ jobs:
           path: gogama-crown-land.mbtiles
           retention-days: 30
           if-no-files-found: error
+ 
+      - name: Export PNG tiles for GitHub Pages
+        run: |
+          python3 - <<'PY'
+          import os
+          import sqlite3
+
+          db = sqlite3.connect(
+              "gogama-crown-land.mbtiles"
+          )
+
+          os.makedirs("tiles", exist_ok=True)
+
+          count = 0
+
+          for z, x, tms_y, data in db.execute(
+              """
+              SELECT
+                  zoom_level,
+                  tile_column,
+                  tile_row,
+                  tile_data
+              FROM tiles
+              """
+          ):
