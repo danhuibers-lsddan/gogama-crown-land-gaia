@@ -390,26 +390,48 @@ jobs:
           if-no-files-found: error
  
       - name: Export PNG tiles for GitHub Pages
+        shell: bash
         run: |
-          python3 - <<'PY'
+          python3 -c '
           import os
           import sqlite3
 
-          db = sqlite3.connect(
-              "gogama-crown-land.mbtiles"
-          )
-
-          os.makedirs("tiles", exist_ok=True)
-
+          db = sqlite3.connect("gogama-crown-land.mbtiles")
           count = 0
 
           for z, x, tms_y, data in db.execute(
-              """
-              SELECT
-                  zoom_level,
-                  tile_column,
-                  tile_row,
-                  tile_data
-              FROM tiles
-              """
+              "SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles"
           ):
+              y = (1 << z) - 1 - tms_y
+              folder = f"tiles/{z}/{x}"
+              os.makedirs(folder, exist_ok=True)
+
+              with open(f"{folder}/{y}.png", "wb") as output:
+                  output.write(data)
+
+              count += 1
+
+          db.close()
+
+          if count == 0:
+              raise RuntimeError("No PNG tiles found")
+
+          open(".nojekyll", "a").close()
+          print(f"Exported {count} PNG tiles")
+          '
+
+      - name: Publish tiles to GitHub Pages branch
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add tiles .nojekyll
+
+          if git diff --cached --quiet; then
+            echo "No map tile changes to publish"
+          else
+            git commit -m "Publish Gogama purple Crown land tiles"
+            git push origin HEAD:main
+          fi 
