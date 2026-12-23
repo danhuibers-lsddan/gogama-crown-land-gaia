@@ -54,7 +54,7 @@ jobs:
 
           # Initial offline map resolution
           MIN_ZOOM = 7
-          MAX_ZOOM = 12
+          MAX_ZOOM = 14
 
           SIZE = 256
 
