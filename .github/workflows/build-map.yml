@@ -4,35 +4,381 @@ on:
   workflow_dispatch:
 
 jobs:
-  check-source:
+  build-map:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - name: Check MoosePin source
+      - name: Install conversion tools
+        run: |
+          python3 -m pip install --user \
+            pmtiles \
+            mapbox-vector-tile \
+            Pillow \
+            mercantile \
+            pyproj
+
+      - name: Download MoosePin Crown Land
         run: |
           curl --fail --location --retry 3 \
-            --range 0-126 \
-            --output header.bin \
+            --output crown_land.pmtiles \
             "https://files.moosepin.com/files/layers/crown_land/crown_land-20261206172240-74f8970e/crown_land.pmtiles"
 
-          python3 - <<'PY'
-          from pathlib import Path
+          ls -lh crown_land.pmtiles
 
-          data = Path("header.bin").read_bytes()
+      - name: Convert Crown Land to raster MBTiles
+        run: |
+          cat > convert.py <<'PY'
+          import gzip
+          import io
+          import math
+          import sqlite3
 
-          if data[:7] != b"PMTiles":
-              raise SystemExit("Invalid PMTiles header")
+          import mercantile
+          import mapbox_vector_tile
 
-          tile_type = data[99]
-          types = {
-              1: "MVT vector",
-              2: "PNG raster",
-              3: "JPEG raster",
-              4: "WebP raster",
-              5: "AVIF raster",
+          from PIL import Image, ImageDraw, ImageChops
+          from pyproj import Geod
+          from pmtiles.reader import Reader, MmapSource, all_tiles
+
+          # Gogama, Ontario
+          LAT = 47.675
+          LON = -81.723
+          RADIUS_M = 100000
+
+          # Initial offline map resolution
+          MIN_ZOOM = 7
+          MAX_ZOOM = 12
+
+          SIZE = 256
+
+          # Purple Crown land overlay
+          # RGBA: Red, Green, Blue, Transparency
+          FILL = (160, 80, 220, 105)
+          OUTLINE = (110, 40, 170, 190)
+
+          geod = Geod(ellps="WGS84")
+
+          circle = []
+          for bearing in range(360):
+              lon, lat, _ = geod.fwd(
+                  LON, LAT, bearing, RADIUS_M
+              )
+              circle.append((lon, lat))
+
+          west = min(p[0] for p in circle)
+          east = max(p[0] for p in circle)
+          south = min(p[1] for p in circle)
+          north = max(p[1] for p in circle)
+
+          db = sqlite3.connect("gogama-crown-land.mbtiles")
+
+          db.execute("""
+              CREATE TABLE metadata (
+                  name TEXT,
+                  value TEXT
+              )
+          """)
+
+          db.execute("""
+              CREATE TABLE tiles (
+                  zoom_level INTEGER,
+                  tile_column INTEGER,
+                  tile_row INTEGER,
+                  tile_data BLOB
+              )
+          """)
+
+          db.execute("""
+              CREATE UNIQUE INDEX tile_index
+              ON tiles (
+                  zoom_level,
+                  tile_column,
+                  tile_row
+              )
+          """)
+
+          metadata = {
+              "name": "Gogama Crown Land 100km Purple",
+              "type": "overlay",
+              "version": "1.0",
+              "description": "Purple Crown land overlay derived from MoosePin",
+              "format": "png",
+              "minzoom": str(MIN_ZOOM),
+              "maxzoom": str(MAX_ZOOM),
+              "bounds": f"{west},{south},{east},{north}",
+              "center": f"{LON},{LAT},10",
+              "attribution": "MoosePin; Ontario open government data"
           }
 
-          print("PMTiles header verified")
-          print("Tile format:", types.get(tile_type, "Unknown"))
-          print("Source check successful")
+          db.executemany(
+              "INSERT INTO metadata VALUES (?, ?)",
+              metadata.items()
+          )
+
+          def tile_pixels(z, x, y):
+              bounds = mercantile.xy_bounds(x, y, z)
+
+              def convert(lon, lat):
+                  mx, my = mercantile.xy(lon, lat)
+
+                  px = (
+                      (mx - bounds.left)
+                      / (bounds.right - bounds.left)
+                      * SIZE
+                  )
+
+                  py = (
+                      (bounds.top - my)
+                      / (bounds.top - bounds.bottom)
+                      * SIZE
+                  )
+
+                  return (round(px), round(py))
+
+              return convert
+
+          def draw_polygon(draw, rings, extent):
+              if not rings:
+                  return
+
+              def scale(ring):
+                  return [
+                      (
+                          round(p[0] * SIZE / extent),
+                          round((extent - p[1]) * SIZE / extent)
+                      )
+                      for p in ring
+                  ]
+
+              outer = scale(rings[0])
+
+              if len(outer) >= 3:
+                  draw.polygon(outer, fill=255)
+
+              for hole in rings[1:]:
+                  points = scale(hole)
+                  if len(points) >= 3:
+                      draw.polygon(points, fill=0)
+
+          count = 0
+          inspected = 0
+
+          with open("crown_land.pmtiles", "rb") as source:
+              reader = Reader(MmapSource(source))
+              header = reader.header()
+
+              print("Source header:", header, flush=True)
+
+              if header["tile_type"] != 1:
+                  raise RuntimeError(
+                      "Expected MVT vector tiles"
+                  )
+
+              for (z, x, y), raw in all_tiles(reader.get_bytes):
+
+                  if not MIN_ZOOM <= z <= MAX_ZOOM:
+                      continue
+
+                  tile_bounds = mercantile.bounds(x, y, z)
+
+                  if (
+                      tile_bounds.east < west
+                      or tile_bounds.west > east
+                      or tile_bounds.north < south
+                      or tile_bounds.south > north
+                  ):
+                      continue
+
+                  inspected += 1
+
+                  if raw[:2] == b"\x1f\x8b":
+                      raw = gzip.decompress(raw)
+
+                  decoded = mapbox_vector_tile.decode(raw)
+
+                  layer = decoded.get("crown_land")
+
+                  if not layer:
+                      continue
+
+                  extent = layer.get("extent", 4096)
+
+                  mask = Image.new("L", (SIZE, SIZE), 0)
+                  draw = ImageDraw.Draw(mask)
+
+                  for feature in layer["features"]:
+                      geometry = feature.get("geometry", {})
+                      kind = geometry.get("type")
+                      coords = geometry.get("coordinates", [])
+
+                      if kind == "Polygon":
+                          draw_polygon(draw, coords, extent)
+
+                      elif kind == "MultiPolygon":
+                          for polygon in coords:
+                              draw_polygon(
+                                  draw, polygon, extent
+                              )
+
+                  if not mask.getbbox():
+                      continue
+
+                  # Clip the overlay to the 100 km radius.
+                  convert = tile_pixels(z, x, y)
+
+                  radius_mask = Image.new(
+                      "L", (SIZE, SIZE), 0
+                  )
+
+                  radius_draw = ImageDraw.Draw(radius_mask)
+
+                  radius_draw.polygon(
+                      [convert(lon, lat) for lon, lat in circle],
+                      fill=255
+                  )
+
+                  mask = ImageChops.multiply(
+                      mask, radius_mask
+                  )
+
+                  if not mask.getbbox():
+                      continue
+
+                  # Purple fill with visible boundary.
+                  image = Image.new(
+                      "RGBA", (SIZE, SIZE), FILL
+                  )
+
+                  image.putalpha(
+                      mask.point(
+                          lambda value: round(
+                              value * FILL[3] / 255
+                          )
+                      )
+                  )
+
+                  edge = Image.new(
+                      "RGBA", (SIZE, SIZE),
+                      (0, 0, 0, 0)
+                  )
+
+                  edge_draw = ImageDraw.Draw(edge)
+
+                  for feature in layer["features"]:
+                      geometry = feature.get("geometry", {})
+                      kind = geometry.get("type")
+                      coords = geometry.get("coordinates", [])
+
+                      polygons = []
+
+                      if kind == "Polygon":
+                          polygons = [coords]
+                      elif kind == "MultiPolygon":
+                          polygons = coords
+
+                      for polygon in polygons:
+                          for ring in polygon:
+                              points = [
+                                  (
+                                      round(p[0] * SIZE / extent),
+                                      round(
+                                          (extent - p[1])
+                                          * SIZE / extent
+                                      )
+                                  )
+                                  for p in ring
+                              ]
+
+                              if len(points) >= 2:
+                                  edge_draw.line(
+                                      points,
+                                      fill=OUTLINE,
+                                      width=1,
+                                      joint="curve"
+                                  )
+
+                  edge_alpha = ImageChops.multiply(
+                      edge.getchannel("A"),
+                      radius_mask
+                  )
+
+                  edge.putalpha(edge_alpha)
+                  image = Image.alpha_composite(image, edge)
+
+                  buffer = io.BytesIO()
+                  image.save(buffer, format="PNG")
+
+                  tms_y = (1 << z) - 1 - y
+
+                  db.execute(
+                      "INSERT INTO tiles VALUES (?, ?, ?, ?)",
+                      (
+                          z,
+                          x,
+                          tms_y,
+                          buffer.getvalue()
+                      )
+                  )
+
+                  count += 1
+
+                  if count % 500 == 0:
+                      db.commit()
+                      print(
+                          f"Rendered {count} tiles",
+                          flush=True
+                      )
+
+          db.commit()
+
+          if count == 0:
+              raise RuntimeError(
+                  "No Crown land tiles were rendered"
+              )
+
+          db.close()
+
+          print(
+              f"Complete: {count} raster tiles "
+              f"from {inspected} inspected source tiles",
+              flush=True
+          )
           PY
+
+          python3 convert.py
+
+      - name: Verify MBTiles output
+        run: |
+          python3 - <<'PY'
+          import sqlite3
+
+          db = sqlite3.connect(
+              "gogama-crown-land.mbtiles"
+          )
+
+          count = db.execute(
+              "SELECT COUNT(*) FROM tiles"
+          ).fetchone()[0]
+
+          formats = dict(
+              db.execute(
+                  "SELECT name, value FROM metadata"
+              ).fetchall()
+          )
+
+          assert count > 0
+          assert formats["format"] == "png"
+
+          print("Raster MBTiles verified")
+          print("Tile count:", count)
+          print("Map name:", formats["name"])
+          PY
+
+      - name: Upload Gaia GPS map
+        uses: actions/upload-artifact@v4
+        with:
+          name: gogama-crown-land-gaia-purple
+          path: gogama-crown-land.mbtiles
+          retention-days: 30
+          if-no-files-found: error
