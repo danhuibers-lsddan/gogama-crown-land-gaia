@@ -1,0 +1,38 @@
+name: Build Gogama Crown Land Map
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check-source:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check MoosePin source
+        run: |
+          curl --fail --location --retry 3 \
+            --range 0-126 \
+            --output header.bin \
+            "https://files.moosepin.com/files/layers/crown_land/crown_land-20261206172240-74f8970e/crown_land.pmtiles"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          data = Path("header.bin").read_bytes()
+
+          if data[:7] != b"PMTiles":
+              raise SystemExit("Invalid PMTiles header")
+
+          tile_type = data[99]
+          types = {
+              1: "MVT vector",
+              2: "PNG raster",
+              3: "JPEG raster",
+              4: "WebP raster",
+              5: "AVIF raster",
+          }
+
+          print("PMTiles header verified")
+          print("Tile format:", types.get(tile_type, "Unknown"))
+          print("Source check successful")
+          PY
